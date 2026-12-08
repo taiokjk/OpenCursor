@@ -16,7 +16,7 @@ import { ImagePreview } from "../shared/ImagePreview";
 import { MarkdownView } from "../shared/MarkdownView";
 import { vscode } from "../shared/vscode";
 import { Composer, ContextRing, contextWindowFor, KIND_SVG, applyFileIconTo, type ComposerDraft } from "./components/Composer";
-import { ToolCard, TaskActivityContext, ModelPickerContext, InlineModelPicker, isReadonlySubagent, TimeoutBadge, ToolTimeoutWatch, isToolCountdownActive, useLiveDisclosure } from "./components/Tool";
+import { ToolCard, TaskActivityContext, ModelPickerContext, InlineModelPicker, InlineAccountPicker, isReadonlySubagent, TimeoutBadge, ToolTimeoutWatch, isToolCountdownActive, useLiveDisclosure } from "./components/Tool";
 import { History } from "./components/History";
 import { MessageActions } from "./components/MessageActions";
 import { WorkingSection } from "./components/WorkingSection";
@@ -27,7 +27,7 @@ import { StaggerReveal, TextSwap } from "../shared/TextTransitions";
 import { AnimatedDisclosure } from "../shared/AnimatedDisclosure";
 import { setMotionPreference, type MotionPreference } from "../shared/motionPreference";
 import { WorkflowDialog, GoalBanner, VerificationCard } from "./components/Workflow";
-import type { AgentEvent, ApprovalMode, ApprovalPolicy, ApprovalRequestInfo, AssistantBlock, AssistantTurn, Attachment, ConversationSummary, ErrorBlock, InMessage, MentionItem, Mode, ModelDef, ModelOption, OutMessage, PendingChangeInfo, PersonaInfo, TeamInfo, ThinkingBlock, ToolBlock, Turn, UserTurn } from "./types";
+import type { AgentEvent, ApprovalMode, ApprovalPolicy, ApprovalRequestInfo, AssistantBlock, AssistantTurn, Attachment, ConversationSummary, ErrorBlock, InMessage, MentionItem, Mode, ModelDef, ModelOption, OAuthAccountChoice, OutMessage, PendingChangeInfo, PersonaInfo, TeamInfo, ThinkingBlock, ToolBlock, Turn, UserTurn } from "./types";
 import { applyEvent, applyToBlocks, closeTrailingThinking, forceSettleOpenWork, parsePartialArgs, renderMentionTokens } from "./types";
 
 function post(msg: OutMessage) {
@@ -653,6 +653,8 @@ function ErrorCard({ block, callId, defaultModel }: { block: ErrorBlock; callId?
   const [now, setNow] = React.useState(() => Date.now());
   const [resuming, setResuming] = React.useState(false);
   const [chosenModel, setChosenModel] = React.useState<string>("");
+  // undefined = keep the chat's current account; "" = Auto.
+  const [chosenAccount, setChosenAccount] = React.useState<string | undefined>(undefined);
 
   React.useEffect(() => {
     setResuming(false);
@@ -684,6 +686,7 @@ function ErrorCard({ block, callId, defaultModel }: { block: ErrorBlock; callId?
                 : `Quota limit reached — auto-resuming in ${formatQuotaCountdown(remainingMs)} (at ${resetClock}) · (${block.retrying.attempt}/${block.retrying.max})`}
             </span>
             <InlineModelPicker selected={chosenModel || effectiveModel || ""} onSelect={setChosenModel} />
+            <InlineAccountPicker model={chosenModel || effectiveModel || ""} selected={chosenAccount} onSelect={setChosenAccount} />
             <button
               type="button"
               className="ap-btn allow quota-resume-btn"
@@ -694,6 +697,7 @@ function ErrorCard({ block, callId, defaultModel }: { block: ErrorBlock; callId?
                   type: "resumeQuotaWait",
                   ...(callId ? { callId } : {}),
                   ...(chosenModel ? { model: chosenModel } : {}),
+                  ...(chosenAccount !== undefined ? { account: chosenAccount } : {}),
                 });
               }}
             >
@@ -1159,6 +1163,10 @@ export function App() {
   const [models, setModels] = React.useState<string[]>([]);
   const [modelList, setModelList] = React.useState<ModelDef[]>([]);
   const [selectedModel, setSelectedModel] = React.useState("");
+  // OAuth account the active chat is pinned to ("" = balanced across accounts).
+  const [oauthAccountId, setOauthAccountId] = React.useState("");
+  const oauthAccountIdRef = React.useRef("");
+  const [oauthAccounts, setOauthAccounts] = React.useState<OAuthAccountChoice[]>([]);
   const [conversations, setConversations] = React.useState<ConversationSummary[]>([]);
   const [activeId, setActiveId] = React.useState<string | undefined>(undefined);
   const [workspaceRoot, setWorkspaceRoot] = React.useState<string>();
@@ -1615,6 +1623,9 @@ export function App() {
           modeRef.current = resolvedMode;
           setMode(resolvedMode);
           setSelectedModel(resolvedModel);
+          oauthAccountIdRef.current = msg.oauthAccountId ?? "";
+          setOauthAccountId(oauthAccountIdRef.current);
+          if (msg.oauthAccounts) setOauthAccounts(msg.oauthAccounts);
           seedSession(msg.activeId, msg.turns || [], msg.usedTokens, msg.runningConvIds?.includes(msg.activeId ?? "") ?? false);
           markRunning(msg.runningConvIds);
           for (const s of sessionsRef.current.values()) s.pause = undefined;
@@ -1717,6 +1728,12 @@ export function App() {
           setSelectedModel(fallbackModel); // auto hidden for now
           break;
         }
+        case "accountSelected": {
+          if (msg.convId !== activeIdRef.current) break;
+          oauthAccountIdRef.current = msg.accountId;
+          setOauthAccountId(msg.accountId);
+          break;
+        }
         case "configState":
           if (msg.approvalPolicy) setApprovalPolicy(msg.approvalPolicy);
           setPersonas(msg.personas || []);
@@ -1724,6 +1741,7 @@ export function App() {
           if (msg.teams) setTeams(msg.teams);
           if (msg.activeTeamIds) setActiveTeamIds(msg.activeTeamIds);
           if (msg.refineModel !== undefined) setRefineModel(msg.refineModel);
+          if (msg.oauthAccounts) setOauthAccounts(msg.oauthAccounts);
           if (msg.uiPrefs) setUiPrefs({ ...msg.uiPrefs, perTabDrafts: msg.uiPrefs.perTabDrafts !== false });
           // Only follow the global default persona for brand-new (empty) chats.
           if (sessionFor(activeIdRef.current).turns.length === 0) setPersonaId(msg.activePersonaId || "default");
@@ -1766,6 +1784,8 @@ export function App() {
           modeRef.current = nextMode;
           setSelectedModel(nextModel);
           setMode(nextMode);
+          oauthAccountIdRef.current = msg.oauthAccountId ?? "";
+          setOauthAccountId(oauthAccountIdRef.current);
           setActiveId(msg.activeId);
           setHistoryOpen(false);
           if (msg.personaId) setPersonaId(msg.personaId);
@@ -1920,7 +1940,8 @@ export function App() {
     }
     pinTopRef.current = true;
     force();
-    post({ ...sendMessageIntent(convId, text, attachments, model, mode2), requestId: crypto.randomUUID() });
+    // The host applies the account only to a chat this send creates; existing chats already hold their pick.
+    post({ ...sendMessageIntent(convId, text, attachments, model, mode2), requestId: crypto.randomUUID(), ...(oauthAccountIdRef.current ? { oauthAccountId: oauthAccountIdRef.current } : {}) });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -1939,13 +1960,13 @@ export function App() {
     const item = queued[i];
     if (activeId && item && !isQueuedSteering(item)) post({ type: "queueAction", convId: activeId, id: item.id, action: "edit" });
   };
-  const runQueuedNow = (i: number, model?: string) => {
+  const runQueuedNow = (i: number, model?: string, account?: string) => {
     const item = queued[i];
-    if (activeId && item && !isQueuedSteering(item)) post({ type: "queueAction", convId: activeId, id: item.id, action: "run", ...(model ? { model } : {}) });
+    if (activeId && item && !isQueuedSteering(item)) post({ type: "queueAction", convId: activeId, id: item.id, action: "run", ...(model ? { model } : {}), ...(account !== undefined ? { account } : {}) });
   };
-  const resume429QueuedNow = (i: number, model?: string) => {
+  const resume429QueuedNow = (i: number, model?: string, account?: string) => {
     const item = queued[i];
-    if (activeId && item && !isQueuedSteering(item)) post({ type: "queueAction", convId: activeId, id: item.id, action: "resume429", ...(model ? { model } : {}) });
+    if (activeId && item && !isQueuedSteering(item)) post({ type: "queueAction", convId: activeId, id: item.id, action: "resume429", ...(model ? { model } : {}), ...(account !== undefined ? { account } : {}) });
   };
   const steerQueued = (item: QueuedMessage) => {
     if (activeId && isRunning && item.status === "queued" && item.text.trim() && !item.attachments?.length) {
@@ -2151,6 +2172,11 @@ export function App() {
     post({ type: "setRefineModel", model });
   });
   const composerOnSelectModel = useStableCallback((m: string) => selectTabModel(m));
+  const composerOnSelectAccount = useStableCallback((accountId: string) => {
+    oauthAccountIdRef.current = accountId;
+    setOauthAccountId(accountId);
+    post({ type: "selectAccount", accountId, ...(activeIdRef.current ? { convId: activeIdRef.current } : {}) });
+  });
   const composerOnSaveModelOptions = useStableCallback((modelId: string, options: ModelOption[]) => {
     setModelList((prev) => prev.map((m) => (m.id === modelId ? { ...m, options } : m)));
     post({ type: "saveModelOptions", modelId, options });
@@ -2168,7 +2194,7 @@ export function App() {
   const composerOnTogglePause = useStableCallback(() => post({ type: "setPause", convId: activeId, paused: !pause }));
 
   return (
-    <ModelPickerContext.Provider value={{ models, modelList, selectedModel }}>
+    <ModelPickerContext.Provider value={{ models, modelList, selectedModel, oauthAccounts, oauthAccountId }}>
     <div className={"app" + (uiPrefs.chatTextSize !== "default" ? ` text-${uiPrefs.chatTextSize}` : "")}>
       <div className="chat-header">
         <div
@@ -2376,6 +2402,8 @@ export function App() {
                           post({ type: "saveModelOptions", modelId, options });
                         }}
                         onResetModelOptions={(modelId) => post({ type: "resetModelOptions", modelId })}
+                        refineModel={refineModel}
+                        onRefineModel={composerOnRefineModel}
                         isRunning={isRunning}
                         onSubmit={(text, attachments) => requestEditSubmit(index, text, attachments)}
                         onCancel={() => setEditingIndex(null)}
@@ -2477,7 +2505,7 @@ export function App() {
             {queued.map((q, i) => (
               <QueuedMessageRow key={q.id} item={q} running={isRunning} canMoveUp={queued.slice(0, i).some(item => !isQueuedSteering(item))}
                 steering={isQueuedSteering(q)}
-                onSteer={() => steerQueued(q)} onRun={(m) => runQueuedNow(i, m)} onResume429={(m) => resume429QueuedNow(i, m)}
+                onSteer={() => steerQueued(q)} onRun={(m, a) => runQueuedNow(i, m, a)} onResume429={(m, a) => resume429QueuedNow(i, m, a)}
                 onEdit={() => editQueued(i)} onRemove={() => removeQueued(i)}
                 onMoveUp={() => activeId && post({ type: "queueAction", convId: activeId, id: q.id, action: "up" })} />
             ))}
@@ -2497,6 +2525,9 @@ export function App() {
           modelList={modelList}
           selectedModel={selectedModel}
           onSelectModel={composerOnSelectModel}
+          oauthAccounts={oauthAccounts}
+          oauthAccountId={oauthAccountId}
+          onSelectAccount={composerOnSelectAccount}
           onSaveModelOptions={composerOnSaveModelOptions}
           onResetModelOptions={composerOnResetModelOptions}
           refineModel={refineModel}

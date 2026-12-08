@@ -1165,6 +1165,27 @@ describe("immutable run permissions", () => {
     expect(fixture.executions).toEqual([]);
     expect(fixture.requests[1].tools?.some(t => ["Write", "WebFetch"].includes(t.function.name))).toBe(false);
   });
+  it("lets agent-mode subagents call connected MCP tools through approval", async () => {
+    const { history } = await run([
+      toolTurn(call("Task", { prompt: "query logs", description: "Logs" }, "task")),
+      (req) => {
+        expect(JSON.stringify(req.messages)).toContain("Connected MCP namespaces: test");
+        return toolTurn(call("CallMcpTool", { server: "test", toolName: "write", arguments: {} }, "child-mcp"));
+      },
+      answer("Child done"), answer("Done"),
+    ]);
+    expect(fixture.approve).toHaveBeenCalledWith("mcp__test__write", {}, "child-mcp");
+    expect(fixture.callMcp).toHaveBeenCalledTimes(1);
+    expect(history).toContainEqual(expect.objectContaining({ callId: "task", output: expect.stringContaining("Child done") }));
+  });
+  it("still refuses MCP calls from read-only subagents", async () => {
+    await run([
+      toolTurn(call("Task", { prompt: "query logs", description: "Logs", readonly: true }, "task")),
+      toolTurn(call("CallMcpTool", { server: "test", toolName: "write", arguments: {} }, "child-mcp")),
+      answer("Child done"), answer("Done"),
+    ]);
+    expect(fixture.callMcp).not.toHaveBeenCalled();
+  });
   it("runs generic MCP calls through approval and beforeMcp hooks", async () => {
     const hook = vi.fn(async (event: string) => event === "beforeMcp" ? "blocked fixture" : undefined);
     await run([toolTurn(call("CallMcpTool", { server: "test", toolName: "write", arguments: { value: 1 } }, "mcp")), answer("Blocked")], { onHook: hook });
@@ -1980,6 +2001,23 @@ describe("batch ordering and abort registration", () => {
     ]);
   });
 
+  it("moves a pinned chat to the account chosen on a 429 quota wait, or back to Auto", async () => {
+    const seen: (string | undefined)[] = [];
+    const wakes = [{ action: "manual" as const, account: "claude-code:spare" }, { action: "manual" as const, account: "" }];
+    const { events } = await run([
+      (req) => { seen.push(req.oauthAccountId); throw new Error("HTTP 429 Too Many Requests"); },
+      (req) => { seen.push(req.oauthAccountId); throw new Error("HTTP 429 Too Many Requests"); },
+      (req) => { seen.push(req.oauthAccountId); return answer("Done on Auto."); },
+    ], {
+      model: "claude-opus-5-5",
+      oauthKind: "claude-code",
+      oauthAccountId: "claude-code:work",
+      waitForQuotaReset: async () => wakes.shift()!,
+    });
+    expectFinished(events, "Done on Auto.", 3);
+    expect(seen).toEqual(["claude-code:work", "claude-code:spare", undefined]);
+  });
+
   it("routes built-in specialist subagents to their configured Claude Code and Google Antigravity Gemini models via resolveModelOptions", async () => {
     const { BUILTIN_TEAM_SUBAGENTS } = await import("./teams.js");
     const explorer = BUILTIN_TEAM_SUBAGENTS.find((s: { id: string }) => s.id === "team-explorer")!;
@@ -2021,6 +2059,59 @@ describe("batch ordering and abort registration", () => {
     expect(seenSubRequests).toEqual([
       { model: "gemini-3.8-flash-high", oauthKind: "antigravity" },
     ]);
+  });
+
+  describe("when the agent chooses subagent models", () => {
+    const models = ["__oauth__:claude-code::claude-opus-5-5", "__oauth__:claude-code::claude-sonnet-5-5", "__oauth__:antigravity::gemini-3.8-flash-high"];
+    const resolveModelOptions = (childModel: string) => ({
+      model: childModel.includes("::") ? childModel.slice(childModel.indexOf("::") + 2) : childModel,
+      oauthKind: (childModel.startsWith("__oauth__:antigravity::") ? "antigravity" : "claude-code") as "antigravity" | "claude-code",
+      contextTokens: 1_000_000,
+    });
+
+    it("ignores configured subagent models and uses the model the agent picks", async () => {
+      const { BUILTIN_TEAM_SUBAGENTS } = await import("./teams.js");
+      const seen: string[] = [];
+      const { events } = await run([
+        // Explorer is configured for Gemini; the agent picks Sonnet instead.
+        toolTurn(call("Task", { prompt: "Map the repo", description: "Explore", subagent_type: "Explorer", model: "__oauth__:claude-code::claude-sonnet-5-5" }, "t1")),
+        (req) => { seen.push(req.model); return answer("Mapped."); },
+        answer("Done."),
+      ], { model: "claude-opus-5-5", oauthKind: "claude-code", customSubagents: BUILTIN_TEAM_SUBAGENTS, subagentModel: models[2], agentChoosesSubagentModel: true, availableModels: models, resolveModelOptions });
+      expectFinished(events, "Done.", 3);
+      expect(seen).toEqual(["claude-sonnet-5-5"]);
+    });
+
+    it("falls back to the chat model, not the configured models, when the agent names none or an unknown one", async () => {
+      const { BUILTIN_TEAM_SUBAGENTS } = await import("./teams.js");
+      const seen: string[] = [];
+      const { events } = await run([
+        toolTurn(call("Task", { prompt: "Map", description: "Explore", subagent_type: "Explorer" }, "t1"), call("Task", { prompt: "Plan", description: "Plan", model: "made-up-model" }, "t2")),
+        (req) => { seen.push(req.model); return answer("One."); },
+        (req) => { seen.push(req.model); return answer("Two."); },
+        answer("Done."),
+      ], { model: "claude-opus-5-5", oauthKind: "claude-code", customSubagents: BUILTIN_TEAM_SUBAGENTS, subagentModel: models[2], agentChoosesSubagentModel: true, availableModels: models, resolveModelOptions });
+      expectFinished(events, "Done.", 4);
+      expect(seen).toEqual(["claude-opus-5-5", "claude-opus-5-5"]);
+    });
+
+    it("tells the agent it chooses, listing the enabled models in the context and Task schema", async () => {
+      await run([answer("Ok.")], { model: "claude-opus-5-5", oauthKind: "claude-code", agentChoosesSubagentModel: true, availableModels: ["claude-opus-5-5", ...models], resolveModelOptions });
+      const request = JSON.stringify(fixture.requests[0].messages);
+      expect(request).toContain("<subagent_models>");
+      for (const id of models) expect(request).toContain(`- ${id}`);
+      // Bare duplicates of scoped ids are not listed separately.
+      expect(request).not.toContain("- claude-opus-5-5\\n");
+      const task = fixture.requests[0].tools?.find((t) => t.function.name === "Task");
+      expect(JSON.stringify(task)).toContain("chosen from <subagent_models>");
+    });
+
+    it("leaves the prompt and Task schema unchanged when off", async () => {
+      await run([answer("Ok.")], { availableModels: models });
+      expect(JSON.stringify(fixture.requests[0].messages)).not.toContain("<subagent_models>");
+      const task = fixture.requests[0].tools?.find((t) => t.function.name === "Task");
+      expect(JSON.stringify(task)).toContain("Omit it unless the user explicitly named a model");
+    });
   });
 });
 
