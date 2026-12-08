@@ -712,6 +712,11 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 			const childApiKeyPool = "apiKeyPool" in childConfig ? childConfig.apiKeyPool : apiKeyPool;
 			const childAnthropic = childConfig.anthropic !== undefined ? childConfig.anthropic : anthropic;
 			const childOAuthKind = "oauthKind" in childConfig ? childConfig.oauthKind : oauthKind;
+			// A subagent's own account choice (kept on the collaborator) wins over the chat's pin.
+			const childPin = (kind?: OAuthKind) => {
+				const pick = collaborator.oauthAccountId ?? oauthAccountId;
+				return kind && pick?.startsWith(`${kind}:`) ? pick : undefined;
+			};
 			// Per-subagent abort: child controller linked to the parent signal so the
 			// user can stop just this subagent and return to the parent.
 			const childAC = new AbortController();
@@ -759,7 +764,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 				shellOwnerKey: toolCtx.shellOwnerKey,
 				anthropic: childAnthropic,
 				oauthKind: childOAuthKind,
-				oauthAccountId: pinnedAccountFor(childOAuthKind),
+				oauthAccountId: childPin(childOAuthKind),
 				systemPromptOverride: subSystemOverride,
 				enableFileReading,
 				enableTerminalSuggestions,
@@ -773,6 +778,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 				waitForQuotaReset: opts.waitForQuotaReset
 					? async (resumeAt, sig) => {
 						const res = await opts.waitForQuotaReset!(resumeAt, sig, callId);
+						if (typeof res === "object" && res.account !== undefined) collaborator.oauthAccountId = res.account;
 						if (typeof res === "object" && res.model) {
 							collaborator.model = res.model;
 							if (callId) {

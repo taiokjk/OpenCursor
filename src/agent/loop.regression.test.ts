@@ -1973,6 +1973,39 @@ describe("batch ordering and abort registration", () => {
     }));
   });
 
+  it("runs a resumed subagent on the account stored for it, not the chat's pin, and keeps the chat's pin", async () => {
+    const childHistory: Step[] = [
+      { kind: "user", text: "Inspect worker.ts and summarize" },
+      { kind: "assistant", text: "", calls: [call("Read", { path: "worker.ts" }, "sub-read-1")] },
+      { kind: "tool-result", callId: "sub-read-1", name: "Read", output: "export const worker = true;", status: "completed" },
+    ];
+    const history: Step[] = [
+      { kind: "user", text: "Delegate worker inspection to a subagent" },
+      { kind: "assistant", text: "", calls: [call("Task", { prompt: "Inspect worker.ts and summarize", description: "Inspect worker" }, "sub-task-1")] },
+      { kind: "tool-result", callId: "sub-task-1", name: "Task", output: "(subagent cancelled)", status: "completed" },
+    ];
+    const seen: Array<string | undefined> = [];
+    const agent = (oauthAccountId?: string) => ({ id: "sub-task-1", title: "Inspect worker", model: "claude-opus-5-5", readonly: false, status: "interrupted" as const, result: "(subagent cancelled)", history: structuredClone(childHistory), mailbox: [], updatedAt: Date.now(), ...(oauthAccountId !== undefined ? { oauthAccountId } : {}) });
+    const options = (contextState: NonNullable<RunAgentOptions["contextState"]>) => ({
+      prompt: "Delegate worker inspection to a subagent", history: structuredClone(history), contextState, resumeFromCheckpoint: true,
+      model: "claude-opus-5-5", oauthKind: "claude-code" as const, oauthAccountId: "claude-code:work",
+    });
+    const answers = [
+      (req: StreamChatOpts) => { seen.push(req.oauthAccountId); return answer("Child done."); },
+      (req: StreamChatOpts) => { seen.push(req.oauthAccountId); return answer("Parent done."); },
+    ];
+    await run(answers, options({ agents: [agent("claude-code:spare")] }));
+    expect(seen).toEqual(["claude-code:spare", "claude-code:work"]);
+
+    seen.length = 0;
+    await run([...answers], options({ agents: [agent("")] }));
+    expect(seen).toEqual([undefined, "claude-code:work"]);
+
+    seen.length = 0;
+    await run([...answers], options({ agents: [agent()] }));
+    expect(seen).toEqual(["claude-code:work", "claude-code:work"]);
+  });
+
   it("switches to the user-selected model and provider when waitForQuotaReset returns a replacement model on 429", async () => {
     const seenRequests: { model: string; oauthKind?: string }[] = [];
     const { events } = await run([

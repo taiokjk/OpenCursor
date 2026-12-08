@@ -940,6 +940,45 @@ describe("production chat application lifecycle", () => {
     expect(vscode.postMessage).toHaveBeenCalledWith({ type: "resumeQuotaWait", account: "" });
   });
 
+  it("lets the user pick the account a subagent resumes on, both mid-429 and from checkpoint", () => {
+    const accounts = [
+      { id: "claude-code:work", kind: "claude-code", label: "work@example.com" },
+      { id: "claude-code:spare", kind: "claude-code", label: "spare@example.com" },
+    ];
+    const task = (extra: any) => ({ kind: "tool", callId: "task-1", name: "Task", status: "running", input: { prompt: "Review it", model: "claude-opus-5-5" }, subBlocks: [], ...extra });
+    initial({
+      activeId: "A",
+      selectedModel: "__oauth__:claude-code::claude-opus-5-5",
+      oauthAccountId: "claude-code:work",
+      oauthAccounts: accounts,
+      turns: [{ role: "user", text: "Go" }, { role: "assistant", blocks: [task({
+        subStatus: "running",
+        subBlocks: [{ kind: "error", message: "HTTP 429", retrying: { attempt: 1, max: 4, resumeAt: Date.now() + 90_000 } }],
+      })] }],
+    });
+    act(() => container.querySelector<HTMLElement>(".subagent-card")!.click());
+    const pick = (label: string) => {
+      act(() => container.querySelector<HTMLElement>(".resume-account-select")!.click());
+      act(() => document.querySelector<HTMLElement>(`[aria-label="Use ${label}"]`)!.click());
+    };
+    pick("spare@example.com");
+    vi.mocked(vscode.postMessage).mockClear();
+    act(() => container.querySelector<HTMLButtonElement>(".quota-resume-btn")!.click());
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "resumeQuotaWait", callId: "task-1", account: "claude-code:spare" });
+
+    // The same choice exists once the subagent has stopped, and is sent with the checkpoint resume.
+    message({ type: "initialState", activeId: "A", mode: "ask", selectedModel: "__oauth__:claude-code::claude-opus-5-5", oauthAccountId: "claude-code:work", oauthAccounts: accounts,
+      turns: [{ role: "user", text: "Go" }, { role: "assistant", blocks: [task({ status: "error", subStatus: "error", result: "(subagent failed)" })] }],
+      personas: [], activePersonaId: "default", hasProviders: true, runningConvIds: [], uiPrefs: { motion: "reduced" } });
+    vi.mocked(vscode.postMessage).mockClear();
+    act(() => container.querySelector<HTMLButtonElement>(".sub-resume-btn")!.click());
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "resumeCheckpoint", callId: "task-1" });
+    pick("spare@example.com");
+    vi.mocked(vscode.postMessage).mockClear();
+    act(() => container.querySelector<HTMLButtonElement>(".sub-resume-btn")!.click());
+    expect(vscode.postMessage).toHaveBeenCalledWith({ type: "resumeCheckpoint", callId: "task-1", account: "claude-code:spare" });
+  });
+
   it("pauses on a failed summary, reveals its error on click, and retries with a chosen thinking level", () => {
     initial({ activeId: "A" });
     message({

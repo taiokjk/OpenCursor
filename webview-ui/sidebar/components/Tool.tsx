@@ -526,6 +526,13 @@ function SubagentCard({ block, onOpen, awaitingApproval }: { block: ToolBlock; o
           : "done";
   const canResume = !running && (statusKind === "cancelled" || statusKind === "error");
   const [resumeModel, setResumeModel] = React.useState<string>("");
+  // undefined = keep the subagent's current account; "" = Auto.
+  const [resumeAccount, setResumeAccount] = React.useState<string | undefined>(undefined);
+  const { modelList, selectedModel } = React.useContext(ModelPickerContext);
+  const requestedModel = String(i.model || "");
+  const cardModelId = resumeModel
+    || (requestedModel && modelList.find((m) => m.id === requestedModel || (m.modelId || m.id.replace(/^.*::/, "")) === requestedModel)?.id)
+    || selectedModel;
 
   return (
     <div className={"subagent-card" + (awaitingApproval ? " needs-approval" : "")} data-call-id={block.callId} onClick={() => onOpen?.(block.callId)} role="button" tabIndex={0} title="Open subagent"
@@ -541,6 +548,7 @@ function SubagentCard({ block, onOpen, awaitingApproval }: { block: ToolBlock; o
           {canResume && (
             <>
               <InlineModelPicker selected={resumeModel || String(i.model || "")} onSelect={setResumeModel} />
+              <InlineAccountPicker model={cardModelId} selected={resumeAccount} onSelect={setResumeAccount} />
               <button
                 type="button"
                 className="sub-resume-btn"
@@ -552,6 +560,7 @@ function SubagentCard({ block, onOpen, awaitingApproval }: { block: ToolBlock; o
                     type: "resumeCheckpoint",
                     callId: block.callId,
                     ...(resumeModel ? { model: resumeModel } : {}),
+                    ...(resumeAccount !== undefined ? { account: resumeAccount } : {}),
                   });
                 }}
               >

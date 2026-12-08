@@ -934,6 +934,8 @@ function SubagentChat({
   const subName = subType && subType !== "generalPurpose" ? subType : "";
   const [promptOpen, setPromptOpen] = React.useState(false);
   const [resumeModel, setResumeModel] = React.useState<string>("");
+  // undefined = keep the subagent's current account; "" = Auto.
+  const [resumeAccount, setResumeAccount] = React.useState<string | undefined>(undefined);
   const pinnedApprovals = React.useMemo(() => approvalsForSubagent(block, approvals), [block, approvals]);
   const { modelList, selectedModel } = React.useContext(ModelPickerContext);
   const requestedModel = String(block.input?.model || "");
@@ -978,7 +980,7 @@ function SubagentChat({
               ) : b.kind === "thinking" ? (
                 <ThinkingCard key={bi} block={b} />
               ) : b.kind === "error" ? (
-                <div className="block-group" key={bi}><ErrorCard block={b} callId={block.callId} defaultModel={String(block.input?.model || "")} /></div>
+                <div className="block-group" key={bi}><ErrorCard block={b} callId={block.callId} defaultModel={subModelId} /></div>
               ) : b.kind === "compaction" ? (
                 <div className="block-group" key={bi}><CompactionCard block={b} callId={block.callId} /></div>
               ) : b.kind === "max-steps" ? (
@@ -1009,6 +1011,7 @@ function SubagentChat({
                 {!parentRunning && (block.subStatus === "cancelled" || block.subStatus === "error" || block.status === "error") && (
                   <div className="sub-summary-resume-actions">
                     <InlineModelPicker selected={resumeModel || String(block.input?.model || "")} onSelect={setResumeModel} />
+                    <InlineAccountPicker model={resumeModel || subModelId} selected={resumeAccount} onSelect={setResumeAccount} />
                     <button
                       type="button"
                       className="sub-resume-btn"
@@ -1019,6 +1022,7 @@ function SubagentChat({
                           type: "resumeCheckpoint",
                           callId: block.callId,
                           ...(resumeModel ? { model: resumeModel } : {}),
+                          ...(resumeAccount !== undefined ? { account: resumeAccount } : {}),
                         })
                       }
                     >

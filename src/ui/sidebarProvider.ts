@@ -33,6 +33,7 @@ import { stripModelScope, suggestPattern } from "./sidebar/approvalSuggest";
 import type { PendingApproval, QuotaResumeOptions, RunSession } from "./sidebar/session";
 import { runHooks, runBlockingHooks } from "../integrations/hooksRunner";
 import { findWorkspaceRoot, getWorkspaceRoot, safePath, withWorkspaceRoot } from "../context/workspaceUtils";
+import { agentTouchedPaths } from "../shared/touchedPaths";
 import { allPersonas, getPersona } from "../agent/personas";
 import { pendingChanges, computeHunks } from "../stores/pendingChanges";
 import { applyEvent, closeTrailingThinking, forceSettleOpenWork, parseMentionTokens, reopenInterruptedWorkForResume, renderMentionTokens, setQuestionAnswers, turnsToTranscript, type AgentEvent as SharedAgentEvent, type Turn } from "../shared/turns";
@@ -897,7 +898,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
           break;
         }
         case "openFile":
-          await this._openFile(data.path, data.startLine, data.endLine);
+          await this._openFile(data.path, data.startLine, data.endLine, typeof data.convId === "string" ? data.convId : undefined);
           break;
         case "getFileIcon": {
           const icon = resolveFileIcon(data.filename);
@@ -958,7 +959,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
    * conversation's worktree), extension storage, or files with tracked agent
    * edits. UNC / network paths are refused before any file system access.
    */
-  private _openablePath(input: string): string {
+  private _openablePath(input: string, convId?: string): string {
     if (typeof input !== "string" || /^(?:\\\\|\/\/)/.test(input.trim())) throw new Error("network paths cannot be opened from chat");
     const resolved = safePath(input);
     if (/^(?:\\\\|\/\/)/.test(resolved)) throw new Error("network paths cannot be opened from chat");
@@ -971,8 +972,18 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       const relative = path.relative(path.resolve(root), resolved);
       return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
     });
-    if (!inside && !pendingChanges.has(resolved)) throw new Error("the path is outside the workspace");
+    if (!inside && !pendingChanges.has(resolved) && !this._touchedByAgent(resolved, convId)) throw new Error("the path is outside the workspace");
     return resolved;
+  }
+
+  /** True when the agent itself read or wrote this exact path in the conversation (live run first, then saved). */
+  private _touchedByAgent(resolved: string, convId = this._activeId ?? undefined): boolean {
+    if (!convId) return false;
+    const turns = this._sessions.get(convId)?.turns ?? this._store.get(convId)?.turns;
+    for (const touched of agentTouchedPaths(turns)) {
+      try { if (safePath(touched) === resolved) return true; } catch { /* unusable path */ }
+    }
+    return false;
   }
 
   /** Save a user edit of assistant text or reasoning to the transcript and the model history. */
@@ -1170,14 +1181,14 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private async _openFile(relPath: string, startLine?: number, endLine?: number) {
+  private async _openFile(relPath: string, startLine?: number, endLine?: number, convId?: string) {
     if (!relPath) {
       return;
     }
     try {
       // Use the same resolver as tools so model-facing `/workspace/...` paths
       // become this workspace on Windows instead of the nonexistent C:\workspace.
-      const uri = vscode.Uri.file(this._openablePath(relPath));
+      const uri = vscode.Uri.file(this._openablePath(relPath, convId));
       // Race open so a missing/network path cannot hang the extension host forever.
       const doc = await Promise.race([
         vscode.workspace.openTextDocument(uri),
@@ -1665,6 +1676,14 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     // The resumed run reads the chat's pin when it starts.
     if (!opts?.callId && opts?.account !== undefined) await this._setConversationAccount(id, opts.account, true);
     const conv = this._store.get(id);
+    // A subagent's account choice belongs to that child; the chat's own pin stays as it was.
+    if (conv && opts?.callId && opts.account !== undefined) {
+      const collab = conv.contextState?.agents?.find((a) => a.id === opts.callId);
+      if (collab) {
+        collab.oauthAccountId = opts.account;
+        await this._store.update(id, { contextState: conv.contextState });
+      }
+    }
     if (conv && opts?.model) {
       if (opts.callId) {
         const collab = conv.contextState?.agents?.find((a) => a.id === opts.callId);
