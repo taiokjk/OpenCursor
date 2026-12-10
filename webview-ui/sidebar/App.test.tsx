@@ -1110,4 +1110,69 @@ describe("production chat application lifecycle", () => {
     expect(comp().dataset.model).toBe("api::model-B");
     expect(comp().dataset.mode).toBe("agent");
   });
+
+  describe("tab drag reordering", () => {
+    // jsdom has no layout: lay tabs out as 100px-wide boxes with no gap.
+    const layoutTabs = () => {
+      const bar = container.querySelector<HTMLElement>(".tab-bar")!;
+      bar.getBoundingClientRect = () => ({ left: 0, right: 300, top: 0, bottom: 30, width: 300, height: 30, x: 0, y: 0, toJSON() {} });
+      Object.defineProperty(bar, "scrollWidth", { configurable: true, get: () => 300 });
+      Object.defineProperty(bar, "clientWidth", { configurable: true, get: () => 300 });
+      container.querySelectorAll<HTMLElement>(".tab-bar [data-tab-id]").forEach((tab, i) => {
+        Object.defineProperty(tab, "offsetLeft", { configurable: true, get: () => i * 100 });
+        Object.defineProperty(tab, "offsetWidth", { configurable: true, get: () => 100 });
+      });
+      return bar;
+    };
+    const pointer = (target: EventTarget, type: string, clientX: number) => {
+      const ev = new MouseEvent(type, { bubbles: true, cancelable: true, clientX, button: 0 });
+      Object.defineProperty(ev, "pointerId", { value: 1 });
+      act(() => { target.dispatchEvent(ev); });
+    };
+    const tab = (id: string) => container.querySelector<HTMLElement>(`.tab-bar [data-tab-id="${id}"]`)!;
+    const savedOrder = () => {
+      const updates = vi.mocked(vscode.postMessage).mock.calls.map(([m]) => m as any).filter((m) => m.type === "updateChatWorkspace" && m.state.openTabs);
+      return updates[updates.length - 1]?.state.openTabs;
+    };
+
+    beforeEach(() => {
+      initial({ workspaceState: { openTabs: ["A", "B", "C"], drafts: {} } });
+      layoutTabs();
+      vi.mocked(vscode.postMessage).mockClear();
+    });
+
+    it("moves the dragged tab to the drop slot, shows a red indicator, and persists the order", () => {
+      pointer(tab("A"), "pointerdown", 50);
+      pointer(window, "pointermove", 70);
+      expect(tab("A").classList.contains("dragging")).toBe(true);
+      pointer(window, "pointermove", 280);
+      const indicator = container.querySelector<HTMLElement>(".tab-drop-indicator")!;
+      expect(indicator.style.display).toBe("block");
+      pointer(window, "pointerup", 280);
+      act(() => tab("A").click());
+
+      expect(indicator.style.display).toBe("none");
+      expect(savedOrder()).toEqual(["B", "C", "A"]);
+      expect(Array.from(container.querySelectorAll<HTMLElement>(".tab-bar [data-tab-id]")).map((t) => t.dataset.tabId)).toEqual(["B", "C", "A"]);
+      expect(vscode.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "selectConversation" }));
+    });
+
+    it("treats a small pointer movement as a normal click", () => {
+      pointer(tab("B"), "pointerdown", 150);
+      pointer(window, "pointermove", 152);
+      pointer(window, "pointerup", 152);
+      act(() => tab("B").click());
+      expect(savedOrder()).toBeUndefined();
+      expect(vscode.postMessage).toHaveBeenCalledWith({ type: "selectConversation", id: "B" });
+    });
+
+    it("cancels the drag on Escape without reordering", () => {
+      pointer(tab("C"), "pointerdown", 250);
+      pointer(window, "pointermove", 20);
+      act(() => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+      pointer(window, "pointerup", 20);
+      expect(tab("C").classList.contains("dragging")).toBe(false);
+      expect(savedOrder()).toBeUndefined();
+    });
+  });
 });

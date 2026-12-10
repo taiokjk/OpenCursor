@@ -86,9 +86,29 @@ body {
 	overflow-y: hidden;
 	min-width: 0;
 	scrollbar-width: none;
+	/* Positioning context for the drop indicator, which scrolls with the tabs. */
+	position: relative;
 }
 .tab-bar::-webkit-scrollbar {
 	display: none;
+}
+.tab-drop-indicator {
+	display: none;
+	position: absolute;
+	left: 0;
+	top: 4px;
+	bottom: 4px;
+	width: 2px;
+	border-radius: 1px;
+	background: #f14c4c;
+	box-shadow: 0 0 4px rgba(241, 76, 76, 0.6);
+	pointer-events: none;
+	z-index: 3;
+}
+body.tab-dragging,
+body.tab-dragging * {
+	cursor: grabbing !important;
+	user-select: none !important;
 }
 /* Pill tabs — no dividing rules, active state carries a soft accent wash. */
 .tab {
@@ -149,6 +169,18 @@ body {
 .tab .tab-close svg {
 	width: 11px;
 	height: 11px;
+}
+/* After the base/hover/active tab rules so the carried tab always wins. */
+.tab.dragging {
+	z-index: 2;
+	cursor: grabbing;
+	/* Surface tokens are translucent washes; layer them on the page colour so
+	   the carried tab hides the tabs it passes over. */
+	background: linear-gradient(var(--surface-3, var(--surface-2)), var(--surface-3, var(--surface-2))), var(--bg);
+	color: var(--fg);
+	box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+	/* Follow the pointer immediately instead of easing behind it. */
+	transition: none;
 }
 .chat-header .actions {
 	display: flex;

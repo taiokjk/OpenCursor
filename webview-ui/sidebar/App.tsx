@@ -18,6 +18,7 @@ import { vscode } from "../shared/vscode";
 import { Composer, ContextRing, contextWindowFor, KIND_SVG, applyFileIconTo, type ComposerDraft } from "./components/Composer";
 import { ToolCard, TaskActivityContext, ModelPickerContext, InlineModelPicker, InlineAccountPicker, isReadonlySubagent, TimeoutBadge, ToolTimeoutWatch, isToolCountdownActive, useLiveDisclosure } from "./components/Tool";
 import { History } from "./components/History";
+import { moveToSlot, useTabReorder } from "./useTabReorder";
 import { MessageActions } from "./components/MessageActions";
 import { WorkingSection } from "./components/WorkingSection";
 import { splitWork, hasLiveWork } from "./workPresentation";
@@ -1359,9 +1360,17 @@ export function App() {
 
   // Scroll the active tab into view when it changes (new/opened from history).
   const tabBarRef = React.useRef<HTMLDivElement>(null);
+  const tabDropIndicatorRef = React.useRef<HTMLDivElement>(null);
+  const tabReorder = useTabReorder({
+    barRef: tabBarRef,
+    indicatorRef: tabDropIndicatorRef,
+    onDrop: (id, slot) => setOpenTabs((tabs) => moveToSlot(tabs, tabs.indexOf(id), slot)),
+  });
+  // Keyed on the set of tabs, not their order, so a drag-reorder keeps the scroll position.
+  const openTabSetKey = [...openTabs].sort().join("\u0000");
   React.useEffect(() => {
     tabBarRef.current?.querySelector(".tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [activeId, openTabs]);
+  }, [activeId, openTabSetKey]);
 
   // Brand-new (id-less) chats use the "" key until the backend assigns an id.
   const sessionFor = (id: string | undefined): ChatSession => {
@@ -2372,8 +2381,11 @@ export function App() {
             return (
               <div
                 key={tabId || "new"}
-                className={"tab" + (isActive ? " active" : "")}
+                className={"tab" + (isActive ? " active" : "") + (tabReorder.draggingId === tabId ? " dragging" : "")}
+                data-tab-id={tabId}
+                onPointerDown={(e) => tabReorder.onPointerDown(e, tabId)}
                 onClick={() => {
+                  if (tabReorder.consumeClick()) return;
                   if (subTab) setSubTab(null);
                   if (tabId === "") {
                     if (activeId) post({ type: "newConversation" });
@@ -2419,6 +2431,7 @@ export function App() {
               </span>
             </div>
           )}
+          <div ref={tabDropIndicatorRef} className="tab-drop-indicator" aria-hidden="true" />
         </div>
         <div className="actions">
           <button className="hicon" title="New Chat" onClick={() => post({ type: "newConversation" })}>
