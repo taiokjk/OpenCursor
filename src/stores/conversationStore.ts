@@ -41,6 +41,12 @@ export interface Conversation {
   usedTokens?: number;
   archivedAt?: number;
   forkedFrom?: string;
+  /** Conversation this one continues from a checkpoint (quota guard or cold cache). */
+  continuedFrom?: string;
+  /** Checkpoint directory shared by a conversation and its continuations. */
+  checkpointChain?: string;
+  /** false disables the quota guard for this conversation (set on continuations). */
+  quotaGuard?: boolean;
   goal?: ConversationGoal;
   queue?: QueuedMessage[];
   reviewTarget?: ReviewTarget;
@@ -129,7 +135,7 @@ type StoreState = {
 // A single synchronous view per workspace prevents competing live sessions from
 // losing each other's changes while VS Code asynchronously flushes its Memento.
 const sharedStates = new WeakMap<vscode.Memento, StoreState>();
-type ConversationPatch = Partial<Pick<Conversation, "steps" | "contextState" | "turns" | "title" | "personaId" | "model" | "mode" | "oauthAccountId" | "usedTokens" | "archivedAt" | "goal" | "queue" | "reviewTarget" | "runEvents" | "steeringQueue" | "steering" | "workspaceRoot" | "allowModelOutputEdits">>;
+type ConversationPatch = Partial<Pick<Conversation, "steps" | "contextState" | "turns" | "title" | "continuedFrom" | "checkpointChain" | "quotaGuard" | "personaId" | "model" | "mode" | "oauthAccountId" | "usedTokens" | "archivedAt" | "goal" | "queue" | "reviewTarget" | "runEvents" | "steeringQueue" | "steering" | "workspaceRoot" | "allowModelOutputEdits">>;
 const BODY_KEYS = ["turns", "steps", "contextState", "runEvents"] as const;
 type StoredConversation = Conversation & { bodyInFile?: true; openRun?: true };
 

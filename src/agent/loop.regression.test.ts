@@ -15,6 +15,10 @@ import type { Tool } from "./tools/types";
 import type { ToolSpec } from "./tools/schemas";
 import { OPTIONAL_BUILTIN_TOOLS } from "./deferredTools";
 import { ApiKeyPool } from "./provider/apiKeyPool";
+import { QuotaGuard } from "./quotaGuard";
+import * as fsp from "node:fs/promises";
+import * as nodeOs from "node:os";
+import * as nodePath from "node:path";
 
 type ScriptedTurn = ProviderEvent[] | ((request: StreamChatOpts) => ProviderEvent[] | Promise<ProviderEvent[]>);
 
@@ -1842,6 +1846,40 @@ describe("batch ordering and abort registration", () => {
     expect(aborts.has("read-1")).toBe(true);
     aborts.get("read-1")!();
     expect(toolSignal?.aborted).toBe(false);
+  });
+
+  it("stops at the quota guard, checkpoints from the cached prefix, waits, and hands off", async () => {
+    const dir = await fsp.mkdtemp(nodePath.join(nodeOs.tmpdir(), "oc-guard-"));
+    const guard = new QuotaGuard({ percent: 2, fetchLimits: async () => [] });
+    const waitForQuotaReset = vi.fn(async () => "timer" as const);
+    const contextState: NonNullable<RunAgentOptions["contextState"]> = {};
+    const { events, history } = await run([
+      () => { guard.tripped = { percent: 1.5, label: "Session (5h)", resetAt: Date.now() + 60_000 }; return toolTurn(call("Read", { path: "a.ts" }, "read-1")); },
+      answer("## Goal\nFinish the parser"),
+    ], { quotaGuard: guard, checkpointDir: dir, contextState, waitForQuotaReset });
+
+    const checkpointRequest = fixture.requests[1];
+    const firstRequest = fixture.requests[0];
+    // Same prefix as the real request, plus one instruction: billed as a cache read.
+    expect(checkpointRequest.messages.slice(0, firstRequest.messages.length)).toEqual(firstRequest.messages);
+    expect(JSON.stringify(checkpointRequest.messages.at(-1))).toContain("continuation checkpoint");
+    expect(checkpointRequest.tools).toEqual(firstRequest.tools);
+    expect(waitForQuotaReset).toHaveBeenCalledOnce();
+    expect(events).toContainEqual(expect.objectContaining({ type: "retry", guard: expect.objectContaining({ threshold: 2, label: "Session (5h)" }) }));
+    expect(contextState.handoff?.reason).toBe("quota-guard");
+    expect(await fsp.readFile(contextState.handoff!.checkpoint.path, "utf8")).toContain("Finish the parser");
+    // The checkpoint request never enters the conversation.
+    expect(history.some(step => step.kind === "user" && step.text.includes("continuation checkpoint"))).toBe(false);
+    expect(events).toContainEqual({ type: "run-status", status: "finished" });
+  });
+
+  it("writes an idle checkpoint without adding a turn", async () => {
+    const dir = await fsp.mkdtemp(nodePath.join(nodeOs.tmpdir(), "oc-idle-"));
+    const history: Step[] = [{ kind: "user", text: "Earlier request" }, { kind: "assistant", text: "Earlier answer", calls: [] }];
+    const contextState: NonNullable<RunAgentOptions["contextState"]> = {};
+    await run([answer("## Goal\nEarlier request")], { checkpointOnly: true, checkpointDir: dir, history, contextState, prompt: "" });
+    expect(history).toHaveLength(2);
+    expect(contextState.idleCheckpoint?.reason).toBe("idle");
   });
 
   it("pauses in-place on 429 with a resumeAt countdown and resumes when waitForQuotaReset resolves", async () => {

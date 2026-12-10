@@ -42,6 +42,8 @@ export interface QueuedMessage {
   resume?: boolean;
   /** Resume directly from the last checkpoint without injecting a new user turn (429 out-of-quota path). */
   resume429?: boolean;
+  /** Marks the opening message of a continuation conversation. */
+  continuation?: import("./turns").ContinuationInfo;
 }
 
 export interface ChatWorkspaceState {

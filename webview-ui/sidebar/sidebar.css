@@ -278,6 +278,59 @@ body {
 	min-width: 0;
 }
 /* Compact user messages align to the right of the transcript. */
+.continuation-divider {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	margin: 24px 0 8px;
+	padding: 10px 12px;
+	border-top: 2px solid var(--warn);
+	border-bottom: 1px solid var(--warn-line);
+	background: var(--warn-weak);
+	color: var(--fg-dim);
+	font-size: 0.85em;
+}
+.continuation-divider-label {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	color: var(--warn);
+	font-size: 1.1em;
+}
+.continuation-divider-label strong {
+	font-weight: 600;
+	letter-spacing: 0.02em;
+	text-transform: uppercase;
+}
+.continuation-divider-label span {
+	color: var(--fg-dim);
+}
+/* The earlier conversation is context only: dimmed and never pinned while scrolling. */
+.previous-transcript {
+	opacity: 0.6;
+}
+.previous-transcript:hover,
+.previous-transcript:focus-within {
+	opacity: 0.85;
+}
+.previous-transcript .chat-turn-group > .msg.user:not(.editing) {
+	position: relative;
+	top: auto;
+}
+.previous-transcript .chat-turn-group {
+	min-height: 0;
+}
+.continuation-divider .link-btn {
+	background: none;
+	border: none;
+	padding: 0;
+	color: var(--vscode-textLink-foreground);
+	cursor: pointer;
+	font: inherit;
+}
+.continuation-divider .link-btn:hover {
+	text-decoration: underline;
+}
 .msg.user {
 	position: relative;
 	align-items: flex-end;
@@ -2267,6 +2320,9 @@ button.working-head:focus-visible { outline: 1px solid var(--control-focus-borde
 	flex-direction: column;
 	align-items: stretch;
 	gap: var(--sp-2);
+}
+.error-card.retrying.quota-wait.quota-guard {
+	border-color: var(--vscode-editorWarning-foreground, var(--line-soft));
 }
 .error-card .quota-wait-main {
 	display: flex;

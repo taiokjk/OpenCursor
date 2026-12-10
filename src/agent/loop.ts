@@ -61,6 +61,8 @@ import { planRelativePath } from "../shared/planPath";
 import { resolveToolName, validateToolInput } from "./toolValidation";
 import { VerificationLedger } from "./verification";
 import type { Collaborator } from "./collaborationState";
+import { CHECKPOINT_INSTRUCTION, CHECKPOINT_MAX_TOKENS, cacheTtlMs, isCacheCold, writeCheckpointFile, type CheckpointRecord, type ContinuationReason } from "./checkpoint";
+import { QuotaGuard } from "./quotaGuard";
 import { withExecutionProfile, configuredExecutionProfile, assertExecutionPath, currentExecutionProfile } from "./execution";
 import { disposeBrowserSession } from "./tools/browser";
 
@@ -514,6 +516,8 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 	// replaces entries via spread (never mutates originals), and new steps are
 	// pushed as fresh objects.
 	const history: Step[] = restoreContext(persistedHistory, opts.contextState);
+	// A handoff belongs to the run that set it; a later run in this conversation must not replay it.
+	if (opts.contextState && !opts.checkpointOnly) opts.contextState.handoff = undefined;
 	const runStart = checkpointResume.resumeFromIndex;
 	const archive = new ContextArchive();
 	archive.prepareSteps(persistedHistory);
@@ -797,6 +801,13 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 					? (sig) => opts.waitForCompactionDecision!(sig, callId)
 					: undefined,
 				isSubagent: true,
+				agentId: childId,
+				quotaGuard,
+				checkpointDir: opts.checkpointDir,
+				onQuotaGuardPause: (record) => {
+					childPauseReason = `paused by the ${quotaGuard?.percent ?? ""}% quota rule${record ? `; checkpoint ${record.path}` : ""}`;
+					if (record) collaborator.checkpoint = record.path;
+				},
 				inheritedContext,
 				// Nested Task disabled; child still needs hooks for compaction etc.
 				onHook,
@@ -1034,6 +1045,60 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 		pushSystemNote(`Tool registry changed.\n${capabilityText()}`);
 	};
 	cursorCtx = { ...cursorCtx, userInfo: `${baseUserInfo}\n\n${capabilityText()}`.trim() };
+
+	// The checkpoint request repeats the last request's system, tools and history
+	// byte for byte and appends one instruction, so the provider bills nearly all
+	// of it as a cache read. It never enters the conversation history.
+	const writeCheckpoint = async (reason: ContinuationReason): Promise<CheckpointRecord | undefined> => {
+		if (!opts.checkpointDir || !history.length) return undefined;
+		let text = "";
+		try {
+			for await (const ev of streamChat({
+				apiBaseUrl,
+				apiKey,
+				model,
+				apiKeyPool,
+				messages: buildMessages(system, [...history, { kind: "user", synthetic: true, text: CHECKPOINT_INSTRUCTION }]),
+				tools: schemasFor(mode),
+				maxTokens: maxTokens ?? CHECKPOINT_MAX_TOKENS,
+				promptCacheKey: opts.promptCacheKey ?? shellSessionKey,
+				sampling,
+				modelParams,
+				anthropic,
+				oauthKind,
+				oauthAccountId: pinnedAccountFor(oauthKind),
+				signal,
+				maxRetries: 2,
+			})) {
+				if (ev.type === "text-delta") text += ev.text;
+				else if (ev.type === "usage") emit({ ...ev, type: "usage", model: ev.model ?? model, source: "summary", promptTokens: ev.promptTokens ?? 0, completionTokens: ev.completionTokens ?? 0, totalTokens: 0 });
+			}
+		} catch (error) {
+			if (signal.aborted) return undefined;
+			logError("agent.checkpoint", error, { model, reason, isSubagent: Boolean(isSubagent) });
+			return undefined;
+		}
+		if (!text.trim()) return undefined;
+		try {
+			return await writeCheckpointFile(opts.checkpointDir, { agentId: isSubagent ? opts.agentId : undefined, reason, content: text });
+		} catch (error) {
+			logError("agent.checkpoint-write", error, { dir: opts.checkpointDir });
+			return undefined;
+		}
+	};
+	if (opts.checkpointOnly) {
+		const record = await writeCheckpoint("idle");
+		if (record && opts.contextState) opts.contextState.idleCheckpoint = record;
+		return;
+	}
+	// One guard per run tree; subagents receive the parent's instance.
+	const quotaGuard = opts.quotaGuard ?? (!isSubagent && (opts.quotaGuardPercent ?? 0) > 0 && !chatOnly
+		? new QuotaGuard({
+			percent: opts.quotaGuardPercent!,
+			fetchLimits: async () => oauthKind ? getOAuthQuotaLimits(oauthKind, signal, pinnedAccountFor(oauthKind)) : [],
+		})
+		: undefined);
+
 	const previousContext = [...history].reverse().find((s) => s.kind === "user" && !s.synthetic && s.context);
 	if (enableWorkspaceContext !== false) for (const rule of await scopedInstructionsForPaths([])) instructionFingerprints.add(rule.fingerprint);
 	if (opts.resumeFromCheckpoint && history.length > 0) {
@@ -1073,7 +1138,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 	// Calibrate the character estimate from actual provider usage without using
 	// stale occupancy from before compaction to trigger another summary.
 	let promptTokenRatio = Math.max(1, opts.contextState?.promptTokenRatio ?? 1);
-	const cacheExpiredAtStart = Boolean(opts.contextState?.lastPromptAt && Date.now() - opts.contextState.lastPromptAt >= 300_000);
+	const cacheExpiredAtStart = isCacheCold(opts.contextState?.lastPromptAt, opts.contextState?.cacheTtlMs ?? cacheTtlMs(oauthKind));
 	const responseTokens = responseTokenReservation({ model, apiBaseUrl, maxTokens, anthropic, oauthKind, modelParams });
 
 	try {
@@ -1243,6 +1308,68 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 			}
 			return consumed;
 		};
+		/**
+		 * Quota guard boundary. A subagent checkpoints and ends its run (its parent
+		 * resumes it later by id). The parent first lets running subagents reach
+		 * their own boundary, so its checkpoint reflects their final state, then
+		 * checkpoints and waits for the reset like a 429. Returns the final text
+		 * when the run should end here.
+		 */
+		const stopForQuotaGuard = async (guard: QuotaGuard, trip: NonNullable<QuotaGuard["tripped"]>): Promise<string | undefined> => {
+			const percent = Math.round(trip.percent * 10) / 10;
+			if (isSubagent) {
+				emit({ type: "shell-notify", message: `Quota guard (${trip.label}: ${percent}% left): saving checkpoint…` });
+				const record = await writeCheckpoint("quota-guard");
+				opts.onQuotaGuardPause?.(record);
+				const text = `Paused by the ${guard.percent}% quota rule (${trip.label}: ${percent}% left).${record ? ` Checkpoint: ${record.path}` : " The checkpoint could not be written; resuming continues from the saved history."}`;
+				pushHistory({ kind: "assistant", text, calls: [] });
+				emit({ type: "text-delta", text });
+				return text;
+			}
+			if (activeAgents.size || bgPending()) {
+				emit({ type: "shell-notify", message: `Quota guard (${trip.label}: ${percent}% left): waiting for subagents to save checkpoints…`, tasks: background.activeTasks() });
+				while (bgPending() && !signal.aborted) await awaitPendingBg();
+				await Promise.allSettled([...activeAgents.values()].map(active => active.promise));
+				if (signal.aborted) return undefined;
+			}
+			emit({ type: "shell-notify", message: `Quota guard (${trip.label}: ${percent}% left): saving checkpoint…` });
+			const record = await writeCheckpoint("quota-guard");
+			if (signal.aborted) return undefined;
+			emit({
+				type: "retry",
+				attempt: 1,
+				max: 1,
+				delayMs: Math.max(0, trip.resetAt - Date.now()),
+				resumeAt: trip.resetAt,
+				error: record
+					? `Checkpoint saved to ${record.path}. After the reset, work continues in a new conversation that starts from it.`
+					: "The checkpoint could not be written; this conversation resumes as-is after the reset.",
+				guard: { percent, threshold: guard.percent, label: trip.label, checkpoint: record?.path },
+			});
+			const waitStartedAt = Date.now();
+			const wake = opts.waitForQuotaReset
+				? await opts.waitForQuotaReset(trip.resetAt, signal)
+				: await waitUntilQuotaResumeAt(trip.resetAt, signal);
+			quotaWaitedMs += Math.max(0, Date.now() - waitStartedAt);
+			guard.disarmed = true;
+			guard.tripped = undefined;
+			if (oauthKind) clearOAuthCooldowns(oauthKind);
+			if (!record || !opts.contextState) {
+				pushSystemNote(`The run paused for the ${guard.percent}% quota rule and resumed after the reset. Continue without repeating completed work; resume paused subagents by id when their work is still needed.`);
+				return undefined;
+			}
+			opts.contextState.handoff = {
+				reason: "quota-guard",
+				checkpoint: record,
+				...(typeof wake === "object" && wake.model ? { model: wake.model } : {}),
+				...(typeof wake === "object" && wake.account !== undefined ? { account: wake.account } : {}),
+			};
+			const text = `Paused by the ${guard.percent}% quota rule (${trip.label}: ${percent}% left). Work continues in a new conversation from the checkpoint at ${record.path}.`;
+			pushHistory({ kind: "assistant", text, calls: [] });
+			emit({ type: "text-delta", text });
+			return text;
+		};
+
 		let hitStepLimit = false;
 		for (let step = 0; ; step++) {
 			if (budgetExhausted()) {
@@ -1273,6 +1400,20 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 				return;
 			}
 			if (budgetExhausted()) continue;
+			if (quotaGuard && !quotaGuard.disarmed) {
+				quotaGuard.poke();
+				if (quotaGuard.tripped) {
+					const stopText = await stopForQuotaGuard(quotaGuard, quotaGuard.tripped);
+					if (signal.aborted) {
+						emitSettled("cancelled");
+						return;
+					}
+					if (stopText !== undefined) {
+						finalText = stopText;
+						break;
+					}
+				}
+			}
 
 			// Any background subagents that finished while the model was busy? Report
 			// them now so it never reasons about "still running" work that's done.
@@ -1350,6 +1491,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 			economizeHistory(history);
 			let modelHistory = history;
 			let contextReduced = false;
+			let summarized = false;
 			const coldCachePressure = step === 0 && cacheExpiredAtStart && limitedContext
 				&& stepsTokens(modelHistory) + overheadTokens > fittingBudget * 0.5;
 			if (limitedContext && (stepsTokens(modelHistory) + overheadTokens > fittingBudget || coldCachePressure)) {
@@ -1429,6 +1571,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 						});
 						modelHistory = history;
 						contextReduced = true;
+						summarized = true;
 						emit({ type: "compaction", status: "done", summary, model: summaryTarget.summaryBareModel, thinkingLevel: summaryTarget.summaryThinkingLevel });
 						// The summary is already applied; a hook failure must not report it as failed.
 						try { await onHook?.("postCompact", { summary }, undefined, signal); } catch (error) { logError("agent.postCompact", error); }
@@ -1451,7 +1594,7 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 				// fitting. Later turns and restored chats append to it instead of bringing
 				// back full originals that would immediately need rewriting again.
 				history.splice(0, history.length, ...fitted);
-				if (opts.contextState) saveContext(persistedHistory, history, opts.contextState);
+				if (opts.contextState) saveContext(persistedHistory, history, opts.contextState, summarized);
 			}
 			const messages = buildMessages(system, fitted);
 			const requestTokenEstimate = stepsTokens(fitted) + overheadTokens;
@@ -1529,6 +1672,8 @@ async function runAgentInWorkspace(opts: RunAgentOptions): Promise<void> {
 									if (opts.contextState) {
 										opts.contextState.promptTokenRatio = promptTokenRatio;
 										opts.contextState.lastPromptAt = Date.now();
+										opts.contextState.lastPromptTokens = lastPrompt;
+										opts.contextState.cacheTtlMs = cacheTtlMs(oauthKind);
 									}
 								}
 								lastCompletion = ev.completionTokensTotal ?? ev.completionTokens ?? lastCompletion;

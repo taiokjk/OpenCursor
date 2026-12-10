@@ -87,6 +87,8 @@ export interface ToolSchema {
 
 export interface CacheControl {
   type: "ephemeral";
+  /** Anthropic cache lifetime; omitted = provider default (5 minutes). */
+  ttl?: "5m" | "1h";
 }
 
 export type WireContentPart =
@@ -137,6 +139,14 @@ export type ProviderEvent =
   }
   | { type: "done"; finishReason: string };
 
+/** A wait started by the quota guard rather than a provider 429. */
+export interface QuotaGuardNotice {
+  percent: number;
+  threshold: number;
+  label: string;
+  checkpoint?: string;
+}
+
 export type AgentEvent =
   | { type: "user-steering"; text: string; requestId?: string }
   | { type: "verification"; summary: import("./verification").VerificationSnapshot }
@@ -154,7 +164,7 @@ export type AgentEvent =
   | { type: "subagent-event"; callId: string; event: AgentEvent }
   | { type: "mode-changed"; mode: Mode }
   | { type: "shell-notify"; message: string; tasks?: { id: string; title: string }[] }
-  | { type: "retry"; attempt: number; max: number; delayMs: number; resumeAt?: number; error: string }
+  | { type: "retry"; attempt: number; max: number; delayMs: number; resumeAt?: number; error: string; guard?: QuotaGuardNotice }
   | { type: "compaction"; status: "running" | "done" | "failed"; summary?: string; model?: string; thinkingLevel?: string; error?: string; paused?: boolean }
   | { type: "max-steps"; steps: number }
   | { type: "error"; message: string };

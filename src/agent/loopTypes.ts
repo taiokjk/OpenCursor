@@ -113,6 +113,21 @@ export interface RunAgentOptions {
 	 * It never rejects, so callers keep their normal abort handling.
 	 */
 	waitIfPaused?: (signal: AbortSignal, callId?: string) => Promise<void>;
+	/**
+	 * Stop every agent at a safe boundary once an OAuth quota window falls to this
+	 * remaining percentage (0/undefined = off), checkpoint, and wait for the reset.
+	 */
+	quotaGuardPercent?: number;
+	/** Internal: the guard shared by a parent run and its subagents. */
+	quotaGuard?: import("./quotaGuard").QuotaGuard;
+	/** Directory that receives checkpoint files for this conversation chain. */
+	checkpointDir?: string;
+	/** Collaborator id of a subagent run; names its checkpoint files. */
+	agentId?: string;
+	/** Only write a checkpoint from the saved history (idle precompute); no new turn. */
+	checkpointOnly?: boolean;
+	/** Internal: a subagent stopped by the quota guard reports its checkpoint here. */
+	onQuotaGuardPause?: (checkpoint?: import("./checkpoint").CheckpointRecord) => void;
 	onAfterRun?: () => void;
 	/** Blocking before-shell hook: resolves with a block reason to veto the command. */
 	onBeforeShell?: (command: string, signal?: AbortSignal) => Promise<string | undefined> | void;

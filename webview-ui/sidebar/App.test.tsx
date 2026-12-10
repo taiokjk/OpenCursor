@@ -535,6 +535,44 @@ describe("conversation message actions", () => {
     expect(vscode.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "sendMessage", fromIndex: 2, revertFiles: false }));
   });
 
+  describe("messages from an earlier conversation in the chain", () => {
+    const previous = [{ id: "OLD", title: "Old chat", turns: history }];
+    const current = [{ role: "user" as const, text: "Checkpoint", continuation: { from: "OLD", title: "Old chat", reason: "quota-guard" as const } }];
+    const posted = (type: string) => vi.mocked(vscode.postMessage).mock.calls.map(([m]) => m as any).filter((m) => m.type === type);
+
+    it("asks before resending, shows the input-token estimate, then sends through the old conversation", () => {
+      initial({ turns: current, previous, runningConvIds: [] });
+      vi.mocked(vscode.postMessage).mockClear();
+      act(() => container.querySelectorAll<HTMLButtonElement>('.previous-transcript [aria-label="Resend message"]')[0].click());
+      expect(container.querySelector(".modal-title")?.textContent).toBe("This is an old conversation");
+      const [request] = posted("estimateResend");
+      expect(request).toMatchObject({ convId: "OLD", index: 0, text: "First request" });
+      expect(container.querySelector<HTMLButtonElement>(".modal-actions .btn-primary")!.disabled).toBe(true);
+      message({ type: "resendEstimate", requestId: request.requestId, tokens: 123456, cacheWarm: false, changes: 0 });
+      expect(container.querySelector(".resend-estimate")?.textContent).toContain("123,456");
+      expect(posted("editPrevious")).toHaveLength(0);
+      act(() => container.querySelector<HTMLButtonElement>(".modal-actions .btn-primary")!.click());
+      expect(posted("editPrevious")).toEqual([expect.objectContaining({ fromConvId: "A", convId: "OLD", fromIndex: 0, text: "First request", revertFiles: false })]);
+    });
+
+    it("edits in place and confirms only when the edit is sent", () => {
+      initial({ turns: current, previous, runningConvIds: [] });
+      act(() => container.querySelectorAll<HTMLButtonElement>('.previous-transcript [aria-label="Edit message"]')[0].click());
+      expect(container.querySelectorAll(".previous-transcript .msg.user.editing")).toHaveLength(1);
+      expect(container.querySelector(".modal-title")).toBeNull();
+    });
+
+    it("reverts after confirmation without showing a token estimate", () => {
+      initial({ turns: current, previous, runningConvIds: [] });
+      vi.mocked(vscode.postMessage).mockClear();
+      act(() => container.querySelectorAll<HTMLButtonElement>('.previous-transcript [aria-label="Revert to this message"]')[1].click());
+      expect(container.querySelector(".modal-title")?.textContent).toBe("Revert to an old conversation?");
+      expect(container.querySelector(".resend-estimate")).toBeNull();
+      act(() => container.querySelector<HTMLButtonElement>(".modal-actions .btn-primary")!.click());
+      expect(posted("editPrevious")).toEqual([expect.objectContaining({ convId: "OLD", fromIndex: 2, restore: true })]);
+    });
+  });
+
   it("restores an earlier message as a draft without starting another run", () => {
     initial({ turns: history, runningConvIds: [] });
     vi.mocked(vscode.postMessage).mockClear();

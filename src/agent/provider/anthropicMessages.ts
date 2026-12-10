@@ -18,7 +18,15 @@ interface AnthropicBlock {
   tool_use_id?: string;
   content?: string | AnthropicBlock[];
   source?: { type: "base64"; media_type: string; data: string };
-  cache_control?: { type: "ephemeral" };
+  cache_control?: { type: "ephemeral"; ttl?: "5m" | "1h" };
+}
+
+export interface ToAnthropicOptions {
+  /**
+   * Lifetime for every cache breakpoint. One value for all of them keeps the
+   * API's ordering rule (longer TTLs before shorter ones) trivially satisfied.
+   */
+  cacheTtl?: "1h";
 }
 
 interface AnthropicMessage {
@@ -35,7 +43,7 @@ function systemToBlocks(content: string | WireContentPart[]): AnthropicBlock[] {
     .map((p) => ({ type: "text", text: p.text, ...(p.cache_control ? { cache_control: p.cache_control } : {}) }));
 }
 
-export function toAnthropic(messages: WireMessage[]): { system: AnthropicBlock[]; messages: AnthropicMessage[] } {
+export function toAnthropic(messages: WireMessage[], options: ToAnthropicOptions = {}): { system: AnthropicBlock[]; messages: AnthropicMessage[] } {
   const system: AnthropicBlock[] = [];
   const out: AnthropicMessage[] = [];
 
@@ -139,6 +147,6 @@ export function toAnthropic(messages: WireMessage[]): { system: AnthropicBlock[]
     keep.add(block);
   }
   for (const block of marked) delete block.cache_control;
-  for (const block of keep) block.cache_control = { type: "ephemeral" };
+  for (const block of keep) block.cache_control = options.cacheTtl ? { type: "ephemeral", ttl: options.cacheTtl } : { type: "ephemeral" };
   return { system, messages: out };
 }

@@ -12,6 +12,7 @@
 // renderer). Keep this DOM/React-free so it can run in the host.
 
 import type { ToolOutcome } from "../agent/toolOutcome";
+import type { QuotaGuardNotice } from "../agent/types";
 
 export type Mode = "agent" | "ask" | "plan" | "multitask" | "project" | "debug";
 
@@ -40,7 +41,7 @@ export type AgentEvent =
   | { type: "subagent-event"; callId: string; event: AgentEvent }
   | { type: "mode-changed"; mode: Mode }
   | { type: "shell-notify"; message: string; tasks?: { id: string; title: string }[] }
-  | { type: "retry"; attempt: number; max: number; delayMs: number; resumeAt?: number; error: string }
+  | { type: "retry"; attempt: number; max: number; delayMs: number; resumeAt?: number; error: string; guard?: QuotaGuardNotice }
   | { type: "compaction"; status: "running" | "done" | "failed"; summary?: string; model?: string; thinkingLevel?: string; error?: string; paused?: boolean }
   | { type: "max-steps"; steps: number }
   | { type: "error"; message: string };
@@ -91,7 +92,7 @@ export interface ErrorBlock {
   kind: "error";
   message: string;
   /** When set, the run is retrying; shows a transient "retrying" notice (with optional quota resumeAt timestamp). */
-  retrying?: { attempt: number; max: number; resumeAt?: number };
+  retrying?: { attempt: number; max: number; resumeAt?: number; guard?: QuotaGuardNotice };
 }
 /** Context-compaction marker: earlier conversation was auto-summarized. */
 export interface CompactionBlock {
@@ -133,6 +134,14 @@ export interface UserTurn {
   model?: string;
   /** Mode this message was sent in. */
   mode?: string;
+  /** First message of a conversation continued from another one's checkpoint. */
+  continuation?: ContinuationInfo;
+}
+
+export interface ContinuationInfo {
+  from: string;
+  title: string;
+  reason: "quota-guard" | "idle";
 }
 
 // Mentions live IN the message text as full self-describing tags:
@@ -315,7 +324,7 @@ export function applyToBlocks(blocksIn: AssistantBlock[], ev: AgentEvent): Assis
     const note: ErrorBlock = {
       kind: "error",
       message: ev.error,
-      retrying: { attempt: ev.attempt, max: ev.max, ...(ev.resumeAt !== undefined ? { resumeAt: ev.resumeAt } : {}) },
+      retrying: { attempt: ev.attempt, max: ev.max, ...(ev.resumeAt !== undefined ? { resumeAt: ev.resumeAt } : {}), ...(ev.guard ? { guard: ev.guard } : {}) },
     };
     if (last && last.kind === "error") blocks[blocks.length - 1] = note;
     else blocks.push(note);
@@ -593,7 +602,7 @@ export function applyEvent(turns: Turn[], ev: AgentEvent): Turn[] {
     const note: ErrorBlock = {
       kind: "error",
       message: ev.error,
-      retrying: { attempt: ev.attempt, max: ev.max, ...(ev.resumeAt !== undefined ? { resumeAt: ev.resumeAt } : {}) },
+      retrying: { attempt: ev.attempt, max: ev.max, ...(ev.resumeAt !== undefined ? { resumeAt: ev.resumeAt } : {}), ...(ev.guard ? { guard: ev.guard } : {}) },
     };
     if (ev.resumeAt !== undefined) {
       turn.waitingStartedAt ??= Date.now();

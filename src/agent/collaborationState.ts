@@ -20,6 +20,8 @@ export interface Collaborator {
   history: Step[];
   mailbox: string[];
   result?: string;
+  /** Latest checkpoint file written for this collaborator (quota guard). */
+  checkpoint?: string;
   updatedAt: number;
 }
 export interface AgentControlRequest { action: "list" | "message" | "followup" | "interrupt" | "wait"; id?: string; message?: string; timeout_ms?: number; callId?: string }

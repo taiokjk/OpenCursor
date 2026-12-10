@@ -138,7 +138,9 @@ export function buildClaudeMessagesRequest(accessToken: string, options: ClaudeM
   url: string;
   init: RequestInit;
 } {
-  const { system, messages } = toAnthropic(options.messages);
+  // Subscription requests get the 1-hour cache, as Claude Code requests it;
+  // the default 5-minute entry expires during ordinary pauses between turns.
+  const { system, messages } = toAnthropic(options.messages, { cacheTtl: "1h" });
   if (system[0]?.text !== CLAUDE_SYSTEM_PREFIX) {
     system.unshift({ type: "text", text: CLAUDE_SYSTEM_PREFIX });
   }

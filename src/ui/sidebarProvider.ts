@@ -12,7 +12,9 @@ import { SettingsManager } from "../stores/settingsManager";
 import { runAgent } from "../agent/loop";
 import type { CompactionDecision, QuotaWake } from "../agent/loopTypes";
 import { getThinkingLevels } from "../agent/oauth/protocols/providers/thinkingLevels.js";
-import { AgentEvent, Mode, Attachment } from "../agent/types";
+import { AgentEvent, Mode, Attachment, type Step } from "../agent/types";
+import { stepsTokens } from "../agent/contextEconomy";
+import { restoreContext, truncateContext } from "../agent/contextState";
 import { listModels, generateTitle, pickModel, completeText } from "../agent/provider";
 import { buildComposerPrompt, matchSelectedModels, parseComposition, type Composition } from "../agent/teamComposer";
 import { cleanRefinedText, protectMentions, REFINE_SYSTEM_PROMPT, restoreMentions } from "../agent/promptRefiner";
@@ -49,6 +51,8 @@ import { RunJournal } from "../stores/runJournal";
 import { workspaceStorageDirectory } from "./sidebar/storage";
 import { createConversationWorktree } from "../integrations/worktrees";
 import { reviewInstructions, type QueuedMessage, type ReviewTarget, type GoalStatus, type ChatWorkspaceState } from "../shared/chatSession";
+import { buildContinuationMessage, carryCollaborators, checkpointDirectory, idleCheckpointDelay, isCacheCold, readCheckpoint, type CheckpointRecord, type ContinuationReason } from "../agent/checkpoint";
+import type { ContinuationInfo } from "../shared/turns";
 
 /** Chat links may only open ordinary web pages. */
 function isWebUrl(value: unknown): value is string {
@@ -125,6 +129,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
 
   public async dispose(): Promise<void> {
     this._disposed = true;
+    for (const id of [...this._idleTimers.keys()]) this._clearIdleCheckpoint(id);
     for (const id of this._sessions.keys()) { this._queuePaused.add(id); this._cancelSession(id); }
     await Promise.allSettled([...this._sessions.values()].map((session) => session.done));
     await Promise.allSettled([...this._queueWorkers.values()]);
@@ -163,6 +168,16 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     const convMeta = this._store.getMetadata(id);
     const effectiveModel = data.model ?? convMeta?.model ?? this.settingsManager.getSettings().model;
     const effectiveMode = data.mode ?? convMeta?.mode ?? this._currentMode;
+    const cold = !created && !this._queueActions.has(id) && !this._queueWorkers.has(id) ? this._coldContinuation(id) : undefined;
+    if (cold) {
+      this._clearIdleCheckpoint(id);
+      const requestId = data.requestId || randomUUID();
+      const next = await this._continueConversation(id, "idle", cold, { text: data.text, attachments: data.attachments, model: effectiveModel, mode: effectiveMode, requestId });
+      if (next) {
+        this._view?.webview.postMessage({ type: "requestAccepted", requestId, convId: next, created: false });
+        return;
+      }
+    }
     if (convMeta && (convMeta.model !== effectiveModel || convMeta.mode !== effectiveMode)) {
       await this._store.update(id, { model: effectiveModel, mode: effectiveMode });
     }
@@ -207,7 +222,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         let failure: string | undefined;
         try {
           const prompt = next.resume && !next.resume429 ? `Continue this interrupted request. First reconcile the current files and conversation with work already completed. Do not blindly repeat commands or external side effects. Complete only the remaining work.\n\nOriginal request:\n${next.text}` : next.text;
-          result = await this._handleMessage(prompt, next.attachments, { convId: id, model: next.model, mode: next.mode, runId: next.id, resumeFromCheckpoint: !!next.resume429 });
+          result = await this._handleMessage(prompt, next.attachments, { convId: id, model: next.model, mode: next.mode, runId: next.id, resumeFromCheckpoint: !!next.resume429, continuation: next.continuation });
         } catch (error) {
           failure = error instanceof Error ? error.message : String(error);
           logError("queue.run", error, { conversationId: id });
@@ -224,6 +239,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
           const latest = this._store.get(id);
           if (latest) await this._store.update(id, { queue: (latest.queue ?? []).filter((item) => item.id !== next.id),
             runEvents: capRunEvents([...latest.runEvents ?? [], { runId: next.id, type: "queue.finished", at: Date.now() }]) });
+          if (await this._consumeHandoff(id)) break;
         } else {
           await this._store.updateQueue(id, (queue) => queue.map((item) => item.id === next.id ? { ...item, status: result === "cancelled" ? "interrupted" : "failed", error: failure ?? (result === "cancelled" ? "Request stopped. Resume to continue remaining work." : "Request did not finish. Check the conversation before retrying.") } : item));
           this._queuePaused.add(id);
@@ -683,6 +699,15 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
             model: typeof data.model === "string" && data.model ? data.model : undefined,
             account: this._accountChoice(data.account),
           });
+          break;
+        case "estimateResend": {
+          const estimate = typeof data.convId === "string" && Number.isInteger(data.index)
+            ? this._estimateResend(data.convId, data.index, String(data.text ?? "")) : undefined;
+          this._view?.webview.postMessage({ type: "resendEstimate", requestId: data.requestId, ...(estimate ?? { tokens: 0, cacheWarm: false, changes: 0, missing: true }) });
+          break;
+        }
+        case "editPrevious":
+          await this._editPrevious(data);
           break;
         case "revertToMessage": {
           if (this._activeId && this._store.has(this._activeId)) {
@@ -1259,6 +1284,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       approvalPolicy: this._approvalPolicy(),
       activeId: this._activeId,
       turns: activeTurns,
+      previous: this._previousFor(this._activeId),
       usedTokens: active?.usedTokens,
       oauthAccountId: active?.oauthAccountId ?? "",
       oauthAccounts: this._oauthAccountChoices(),
@@ -1309,6 +1335,21 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
   }
 
   /** Authoritative turns for a conversation: live session turns if running, else stored. */
+  /** Earlier conversations in a continuation chain, oldest first, shown read-only above the current one. */
+  private _previousFor(convId?: string): { id: string; title: string; turns: Turn[] }[] {
+    const chain: { id: string; title: string; turns: Turn[] }[] = [];
+    const seen = new Set(convId ? [convId] : []);
+    let from = convId ? this._store.get(convId)?.continuedFrom : undefined;
+    while (from && !seen.has(from)) {
+      seen.add(from);
+      const conv = this._store.get(from);
+      if (!conv) break;
+      chain.unshift({ id: from, title: conv.title, turns: this._turnsFor(from) });
+      from = conv.continuedFrom;
+    }
+    return chain;
+  }
+
   private _turnsFor(convId?: string): Turn[] {
     if (!convId) return [];
     const live = this._sessions.get(convId);
@@ -1323,9 +1364,8 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
    * the caller with the new text/model. Steps align by counting user steps: keep
    * everything before the Nth user step, where N = user turns before `turnIndex`.
    */
-  private async _truncateConversation(convId: string, turnIndex: number) {
-    const conv = this._store.get(convId);
-    if (!conv) return;
+  /** Turns and model-history steps that remain when a conversation is cut at `turnIndex`. */
+  private _truncated(conv: { turns: Turn[]; steps: Step[] }, turnIndex: number): { turns: Turn[]; steps: Step[] } {
     const turns = conv.turns.slice(0, turnIndex);
     // Count user turns kept — that's how many user steps to keep.
     const keepUserSteps = turns.filter((t) => t.role === "user").length;
@@ -1339,8 +1379,71 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         seen++;
       }
     }
-    const steps = conv.steps.slice(0, cut);
-    await this._store.update(convId, { turns, steps, contextState: undefined });
+    return { turns, steps: conv.steps.slice(0, cut) };
+  }
+
+  private async _truncateConversation(convId: string, turnIndex: number) {
+    const conv = this._store.get(convId);
+    if (!conv) return;
+    const { turns, steps } = this._truncated(conv, turnIndex);
+    // Keep the newest compaction that predates the cut so the next run resends its summary, not the whole history.
+    await this._store.update(convId, { turns, steps, contextState: truncateContext(steps, conv.contextState) });
+  }
+
+  /** Pending file changes in a conversation made at or after `turnIndex`. */
+  private _changesSince(convId: string, turnIndex: number): number {
+    const scope = { conversationId: convId };
+    return pendingChanges.list(scope).filter((c) =>
+      Math.max(-1, ...pendingChanges.snapshots(c.path, scope).map((s) => s.owner?.turnIndex ?? -1)) >= turnIndex).length;
+  }
+
+  /** What resending from a message in an earlier (continued) conversation would cost. */
+  private _estimateResend(convId: string, turnIndex: number, text: string): { tokens: number; cacheWarm: boolean; changes: number } | undefined {
+    const conv = this._store.get(convId);
+    if (!conv) return undefined;
+    const steps = this._truncated(conv, turnIndex).steps;
+    // What the run will actually send: the newest still-valid compaction plus later messages.
+    const kept = stepsTokens(restoreContext(steps, truncateContext(steps, structuredClone(conv.contextState))));
+    // The system prompt and tool schemas are not stored; infer them from the last real request.
+    const last = conv.contextState?.lastPromptTokens ?? conv.usedTokens ?? 0;
+    const overhead = Math.max(0, last - stepsTokens(restoreContext(conv.steps, structuredClone(conv.contextState))));
+    const state = conv.contextState;
+    const cacheWarm = !!state?.lastPromptAt && !isCacheCold(state.lastPromptAt, state.cacheTtlMs ?? 300_000);
+    return { tokens: kept + overhead + Math.ceil(text.length / 4), cacheWarm, changes: this._changesSince(convId, turnIndex) };
+  }
+
+  /**
+   * Edit, resend or revert a message in an earlier conversation of the visible chain.
+   * Like editing any earlier message, everything after it leaves the tab: the newer
+   * continuations are archived (recoverable from History) and the tab switches to `convId`.
+   */
+  private async _editPrevious(data: { fromConvId: string; convId: string; fromIndex: number; text: string; attachments?: Attachment[]; model?: string; mode?: string; revertFiles?: boolean; restore?: boolean }) {
+    const later: string[] = [];
+    for (let id: string | undefined = data.fromConvId; id && id !== data.convId; id = this._store.getMetadata(id)?.continuedFrom) {
+      if (later.includes(id)) break;
+      later.push(id);
+    }
+    if (!this._store.has(data.convId) || this._store.getMetadata(later.at(-1) ?? "")?.continuedFrom !== data.convId) {
+      throw new Error("That message is not part of this conversation's history.");
+    }
+    if ([data.convId, ...later].some((id) => this._sessions.has(id))) throw new Error("Stop the active run before editing an earlier message.");
+    for (const id of later) {
+      this._clearIdleCheckpoint(id);
+      await this._store.update(id, { archivedAt: Date.now() });
+    }
+    if (data.restore) {
+      if (data.revertFiles) await pendingChanges.rejectAll({ conversationId: data.convId, fromTurnIndex: data.fromIndex });
+      await this._truncateConversation(data.convId, data.fromIndex);
+    }
+    this._view?.webview.postMessage({ type: "conversationRedirected", from: data.fromConvId, to: data.convId, fromTurns: this._turnsFor(data.fromConvId) });
+    await this._selectConversation(data.convId);
+    if (data.restore) {
+      this._view?.webview.postMessage({ type: "queueDraft", convId: data.convId, draft: { text: data.text, attachments: data.attachments?.length ? data.attachments : undefined } });
+      return;
+    }
+    await this._handleMessage(data.text, data.attachments, {
+      convId: data.convId, fromIndex: data.fromIndex, model: data.model, mode: data.mode, revertFiles: data.revertFiles,
+    });
   }
 
   private _sendConversations() {
@@ -1402,6 +1505,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       type: "loadConversation",
       activeId: id,
       turns,
+      previous: this._previousFor(id),
       personaId: conv.personaId ?? features.activePersonaId,
       selectedModel,
       mode,
@@ -1673,6 +1777,161 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       }
     }
     if (opts?.account !== undefined) await this._setConversationAccount(id, opts.account, true);
+  }
+
+  /** Checkpoints live in the workspace so the agent can read earlier ones with its normal tools. */
+  private _checkpointDirFor(convId: string): string {
+    const meta = this._store.getMetadata(convId);
+    const root = meta?.workspaceRoot ?? findWorkspaceRoot() ?? this.context.globalStorageUri.fsPath;
+    return checkpointDirectory(path.join(root, ".opencursor", "checkpoints"), meta?.checkpointChain ?? convId);
+  }
+
+  /** A cold conversation with a checkpoint newer than its last reply continues elsewhere. */
+  private _coldContinuation(convId: string): CheckpointRecord | undefined {
+    if (this.featureStore.get().coldStartCheckpoints === false || this._sessions.has(convId)) return undefined;
+    const conv = this._store.get(convId);
+    const state = conv?.contextState;
+    const record = state?.idleCheckpoint;
+    if (!conv || !record || !state?.lastPromptAt || !state.cacheTtlMs) return undefined;
+    if (conv.queue?.some(item => item.status !== "queued")) return undefined;
+    // Writing the checkpoint read (and so renewed) the cached prefix; until that
+    // renewal lapses a plain resend is still cheaper than a fresh conversation.
+    if (record.at < state.lastPromptAt || !isCacheCold(record.at, state.cacheTtlMs)) return undefined;
+    return record;
+  }
+
+  /**
+   * Continue a conversation in a new, linked one that starts from a checkpoint
+   * instead of resending the full (no longer cached) history. Paused subagents
+   * move with their ids so the new parent can resume them.
+   */
+  private async _continueConversation(fromId: string, reason: ContinuationReason, record: CheckpointRecord, request?: { text?: string; attachments?: Attachment[]; model?: string; mode?: Mode; account?: string; requestId?: string }): Promise<string | undefined> {
+    const from = this._store.get(fromId);
+    const checkpoint = from ? await readCheckpoint(record.path) : undefined;
+    if (!from || !checkpoint) return undefined;
+    const { agents, carried } = await carryCollaborators(from.contextState?.agents);
+    const created = await this._store.create(from.personaId);
+    const id = created.id;
+    const model = request?.model ?? from.model;
+    const mode = request?.mode ?? from.mode;
+    const account = request?.account !== undefined ? request.account || undefined : from.oauthAccountId;
+    await this._store.update(id, {
+      title: from.title.replace(/ \(continued\)$/, "") + " (continued)",
+      model, mode, oauthAccountId: account, workspaceRoot: from.workspaceRoot,
+      continuedFrom: fromId, checkpointChain: from.checkpointChain ?? fromId,
+      quotaGuard: false,
+      contextState: agents.length ? { agents } : undefined,
+    });
+    // The old conversation no longer owns these agents or its idle checkpoint.
+    if (from.contextState) {
+      await this._store.update(fromId, { contextState: { ...from.contextState, idleCheckpoint: undefined, handoff: undefined } });
+    }
+    const text = buildContinuationMessage({
+      reason, checkpoint, checkpointPath: record.path, checkpointDir: path.dirname(record.path), agents: carried, request: request?.text,
+    });
+    const continuation = { from: fromId, title: from.title, reason };
+    // Requests queued behind the paused run belong to the continuation now.
+    const moved = (from.queue ?? []).filter(item => item.status === "queued" && item.id !== request?.requestId);
+    if (moved.length) await this._store.updateQueue(fromId, queue => queue.filter(item => !moved.some(m => m.id === item.id)));
+    await this._store.enqueue(id, { id: request?.requestId ?? randomUUID(), text, attachments: request?.attachments, model, mode, createdAt: Date.now(), status: "queued", continuation });
+    for (const item of moved) await this._store.enqueue(id, item);
+    if (this._activeId === fromId) {
+      this._view?.webview.postMessage({ type: "conversationRedirected", from: fromId, to: id, fromTurns: this._turnsFor(fromId) });
+      await this._selectConversation(id);
+    } else {
+      this._sendConversations();
+    }
+    void this._drainQueue(id);
+    this._sendWorkflowState();
+    return id;
+  }
+
+  /** A quota-guard stop hands the work to a fresh conversation after the reset. */
+  private async _consumeHandoff(id: string): Promise<string | undefined> {
+    const handoff = this._store.get(id)?.contextState?.handoff;
+    if (!handoff) return undefined;
+    const next = await this._continueConversation(id, handoff.reason, handoff.checkpoint, { model: handoff.model, account: handoff.account });
+    if (!next) {
+      const state = this._store.get(id)?.contextState;
+      if (state) await this._store.update(id, { contextState: { ...state, handoff: undefined } });
+    }
+    this._sendWorkflowState();
+    return next;
+  }
+
+  private _idleTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  private _clearIdleCheckpoint(convId: string): void {
+    const timer = this._idleTimers.get(convId);
+    if (timer) clearTimeout(timer);
+    this._idleTimers.delete(convId);
+  }
+
+  /** Precompute a checkpoint shortly before an idle conversation's prompt cache expires. */
+  private _scheduleIdleCheckpoint(convId: string): void {
+    this._clearIdleCheckpoint(convId);
+    if (this._disposed || this.featureStore.get().coldStartCheckpoints === false) return;
+    const delay = idleCheckpointDelay(this._store.get(convId)?.contextState);
+    if (delay === undefined) return;
+    this._idleTimers.set(convId, setTimeout(() => {
+      this._idleTimers.delete(convId);
+      void this._writeIdleCheckpoint(convId).catch(error => logError("checkpoint.idle", error, { conversationId: convId }));
+    }, delay));
+  }
+
+  private async _writeIdleCheckpoint(convId: string): Promise<void> {
+    if (this._disposed || this._sessions.has(convId) || this._deleting.has(convId)) return;
+    const conv = this._store.get(convId);
+    if (!conv || conv.archivedAt || conv.queue?.length || idleCheckpointDelay(conv.contextState) === undefined) return;
+    const { selectedModel, mode } = this._conversationModelAndMode(conv);
+    const prov = await this._resolveProviderForModel(selectedModel, { load: false });
+    if (this._localModel(selectedModel)) return;
+    const features = this.featureStore.get();
+    const settings = this.settingsManager.getSettings();
+    const modelKind = prov.oauthKind ?? features.providers.find((p) => p.id === prov.providerId)?.kind;
+    const contextState = conv.contextState ?? {};
+    const abort = new AbortController();
+    const stop = () => abort.abort();
+    // A message sent meanwhile wins; the checkpoint is only an optimization.
+    const watcher = setInterval(() => { if (this._sessions.has(convId) || this._deleting.has(convId)) stop(); }, 1000);
+    try {
+      await withWorkspaceRoot(conv.workspaceRoot, () => runAgent({
+        workspaceRoot: findWorkspaceRoot(),
+        checkpointOnly: true,
+        checkpointDir: this._checkpointDirFor(convId),
+        apiBaseUrl: prov.baseUrl, apiKey: prov.apiKey, apiKeyPool: prov.apiKeyPool, model: prov.model,
+        anthropic: prov.anthropic, oauthKind: prov.oauthKind, oauthAccountId: conv.oauthAccountId,
+        mode, prompt: "", history: conv.steps, contextState,
+        promptCacheKey: convId,
+        maxTokens: settings.maxResponseLength > 0 ? settings.maxResponseLength : undefined,
+        contextTokens: this._contextTokensFor(selectedModel, modelKind),
+        modelParams: optionsToParams(this.featureStore.optionsFor(prov.model, modelKind)),
+        systemPromptOverride: this._personaPromptFor(convId, features),
+        extraInstructions: settings.systemPrompt,
+        enableFileReading: settings.enableFileReading,
+        enableTerminalSuggestions: settings.enableTerminalSuggestions,
+        enableWorkspaceContext: settings.enableWorkspaceContext,
+        enableWebSearch: features.webSearchEnabled !== false,
+        enableWebFetch: features.webFetchEnabled !== false,
+        customSubagents: features.subagents,
+        teams: features.teams,
+        activeTeamIds: features.activeTeamIds,
+        subagentModel: features.agentChoosesSubagentModel ? "" : features.subagentModel,
+        agentChoosesSubagentModel: features.agentChoosesSubagentModel === true,
+        availableModels: this._modelsForProvider(prov.providerId, prov.oauthKind),
+        signal: abort.signal,
+        emit: (event) => {
+          if (event.type === "usage" && features.trackUsage !== false) void recordUsage(event.model ?? prov.model, event.promptTokens, event.completionTokens, event);
+        },
+      }));
+    } finally {
+      clearInterval(watcher);
+    }
+    // Save only the record, never the whole state: a run may have started meanwhile.
+    if (contextState.idleCheckpoint && !this._sessions.has(convId)) {
+      const latest = this._store.get(convId);
+      if (latest) await this._store.update(convId, { contextState: { ...(latest.contextState ?? {}), idleCheckpoint: contextState.idleCheckpoint } });
+    }
   }
 
   private async _resumeCheckpoint(convId?: string | null, opts?: QuotaResumeOptions): Promise<void> {
@@ -2402,7 +2661,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
   private _handleMessage(
     text: string,
     attachments?: Attachment[],
-    edit?: { convId?: string | null; fromIndex?: number; model?: string; mode?: string; revertFiles?: boolean; runId?: string; resumeFromCheckpoint?: boolean },
+    edit?: { convId?: string | null; fromIndex?: number; model?: string; mode?: string; revertFiles?: boolean; runId?: string; resumeFromCheckpoint?: boolean; continuation?: ContinuationInfo },
   ) {
     const id = edit?.convId === undefined ? this._activeId : edit.convId;
     return withWorkspaceRoot(id ? this._store.getMetadata(id)?.workspaceRoot : undefined, () => this._handleMessageInWorkspace(text, attachments, edit));
@@ -2411,7 +2670,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
   private async _handleMessageInWorkspace(
     text: string,
     attachments?: Attachment[],
-    edit?: { convId?: string | null; fromIndex?: number; model?: string; mode?: string; revertFiles?: boolean; runId?: string; resumeFromCheckpoint?: boolean },
+    edit?: { convId?: string | null; fromIndex?: number; model?: string; mode?: string; revertFiles?: boolean; runId?: string; resumeFromCheckpoint?: boolean; continuation?: ContinuationInfo },
   ) {
     if (!text.trim() && (!attachments || attachments.length === 0)) {
       vscode.window.showWarningMessage("OpenCursor: Message cannot be empty");
@@ -2492,7 +2751,8 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       this._pendingPersonaId = undefined;
     }
     const storedConversation = this._store.get(convId);
-    const isFirstMessage = (storedConversation?.steps.length ?? 0) === 0;
+    // A continuation already carries its predecessor's title.
+    const isFirstMessage = (storedConversation?.steps.length ?? 0) === 0 && !edit?.continuation;
     if (isFirstMessage) {
       const fallback = text.trim() ? titleFromText(renderMentionTokens(text)) : attachments?.length ? `${attachments.length} attachment(s)` : "New chat";
       await this._store.update(convId, { title: fallback });
@@ -2514,7 +2774,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     } else {
       seededTurns = [
         ...(storedConversation?.turns ?? []),
-        { role: "user" as const, text, attachments: attachments?.length ? (attachments as any) : undefined, model: modelId, mode: submittedMode },
+        { role: "user" as const, text, attachments: attachments?.length ? (attachments as any) : undefined, model: modelId, mode: submittedMode, ...(edit?.continuation ? { continuation: edit.continuation } : {}) },
       ];
     }
     let resolveDone!: () => void;
@@ -2530,6 +2790,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       contextState,
     };
     this._sessions.set(convId, session);
+    this._clearIdleCheckpoint(convId);
 
     const features = this.featureStore.get();
     const mode = submittedMode;
@@ -2819,6 +3080,8 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
         maxTokens: settings.maxResponseLength > 0 ? settings.maxResponseLength : undefined,
         maxSteps: features.maxAgentSteps > 0 ? features.maxAgentSteps : undefined,
         autoContinue: features.autoContinue === true,
+        quotaGuardPercent: this._store.getMetadata(convId)?.quotaGuard === false ? 0 : features.quotaGuardPercent ?? 2,
+        checkpointDir: this._checkpointDirFor(convId),
         // Note: modelId (not prov.model — that's the gguf basename for llama.cpp).
         contextTokens: this._contextTokensFor(modelId, modelKind),
         modelParams: optionsToParams(this.featureStore.optionsFor(prov.model, modelKind)),
@@ -2921,6 +3184,11 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       } finally {
         this._sessions.delete(convId);
         session.resolveDone();
+        if (!contextState.handoff) this._scheduleIdleCheckpoint(convId);
+        // Queue-driven runs hand off from the drain loop; direct runs (Continue, resume, edit) here.
+        else if (!edit?.runId && !session.abort.signal.aborted) {
+          void this._consumeHandoff(convId).catch(error => logError("checkpoint.handoff", error, { conversationId: convId }));
+        }
         this._sendConversations();
         // Guarantee webview leaves "Working" even if run-status was lost (IDE reopen, stuck subagent).
         this._view?.webview.postMessage({
