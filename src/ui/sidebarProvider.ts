@@ -1190,12 +1190,22 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       // become this workspace on Windows instead of the nonexistent C:\workspace.
       const uri = vscode.Uri.file(this._openablePath(relPath, convId));
       // Race open so a missing/network path cannot hang the extension host forever.
-      const doc = await Promise.race([
-        vscode.workspace.openTextDocument(uri),
-        new Promise<never>((_, rej) =>
-          setTimeout(() => rej(new Error("timed out opening file (path missing or unreachable)")), 5_000),
-        ),
-      ]);
+      let doc: vscode.TextDocument;
+      try {
+        doc = await Promise.race([
+          vscode.workspace.openTextDocument(uri),
+          new Promise<never>((_, rej) =>
+            setTimeout(() => rej(new Error("timed out opening file (path missing or unreachable)")), 5_000),
+          ),
+        ]);
+      } catch (err: any) {
+        // Binary files (images, PDFs) can't be text documents; let VS Code pick a viewer.
+        if (/binary|cannot be opened as text/i.test(String(err?.message || err))) {
+          await vscode.commands.executeCommand("vscode.open", uri);
+          return;
+        }
+        throw err;
+      }
       const editor = await vscode.window.showTextDocument(doc, { preview: true });
       if (startLine) {
         const s = Math.max(0, startLine - 1);
